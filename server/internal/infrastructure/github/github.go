@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -156,11 +157,29 @@ func (job *JobRepo) unzipRepo(ctx context.Context, file string) error {
 			return err
 		}
 		_, copyErr := io.Copy(destination, contextReader{ctx: ctx, Reader: source})
-		if err := errors.Join(copyErr, source.Close(), destination.Close()); err != nil {
+		// Preserve source permissions despite umask 077, without group/other writes
+		// (ZIPs without Unix metadata default to 0666).
+		if err := errors.Join(copyErr, source.Close(), destination.Chmod(f.Mode().Perm()&0o755), destination.Close()); err != nil {
 			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Implicit parent directories also need traversal permissions in the image.
+	// Keep the enclosing temporary directory private to the coordinator.
+	if err := filepath.WalkDir(job.DirPath, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path != job.DirPath && entry.IsDir() {
+			return os.Chmod(path, 0o755)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if err := os.Remove(file); err != nil {

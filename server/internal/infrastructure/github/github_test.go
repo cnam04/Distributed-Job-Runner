@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -154,6 +156,75 @@ func TestUnzipRepoRoot(t *testing.T) {
 				t.Fatalf("archive retained: %v", err)
 			}
 		})
+	}
+}
+
+func TestUnzipRepoPreservesModesUnderRestrictiveUmask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permissions and umask do not apply on Windows")
+	}
+	// Isolate the process-wide umask from other tests and concurrent operations.
+	if os.Getenv("TEST_REPO_RESTRICTIVE_UMASK") != "1" {
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", `umask 077; exec "$@"`, "sh",
+			os.Args[0], "-test.run=^TestUnzipRepoPreservesModesUnderRestrictiveUmask$", "-test.v")
+		cmd.Env = append(os.Environ(), "TEST_REPO_RESTRICTIVE_UMASK=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("restrictive umask regression: %v\n%s", err, output)
+		}
+		return
+	}
+
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	modes := map[string]os.FileMode{
+		"project/":                      os.ModeDir | 0o755,
+		"project/src/deep/transform.py": 0o644,
+		"project/bin/run.sh":            0o755,
+		"project/readonly.txt":          0o444,
+		"project/shared.txt":            0o666,
+	}
+	for name, mode := range modes {
+		header := &zip.FileHeader{Name: name}
+		header.SetMode(mode)
+		file, err := writer.CreateHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !mode.IsDir() {
+			if _, err := io.WriteString(file, "test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "repo.zip")
+	if err := os.WriteFile(zipPath, archive.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := JobRepo{DirPath: dir}
+	if err := repo.unzipRepo(t.Context(), zipPath); err != nil {
+		t.Fatal(err)
+	}
+	// Include implicit parent directories absent from the ZIP's entry list.
+	for _, name := range []string{"project/src", "project/src/deep", "project/bin"} {
+		modes[name] = os.ModeDir | 0o755
+	}
+	for name, mode := range modes {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := mode.Perm() & 0o755
+		if info.Mode().Perm() != want {
+			t.Errorf("%s mode = %04o, want %04o", name, info.Mode().Perm(), want)
+		}
+	}
+	info, err := os.Stat(dir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("temporary repository root is not private: %v, %v", info, err)
 	}
 }
 

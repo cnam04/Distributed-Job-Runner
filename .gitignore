@@ -5,3 +5,8 @@ testjobs/
 .env
 .env.swp
 .DS_store
+
+server/artifacts/
+demo-data/
+__pycache__/
+.local-run/

@@ -4,12 +4,12 @@ import (
 	"context"
 	"distributed-job-runner/internal/job"
 	"errors"
+	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 type RepoFetcher interface {
@@ -32,16 +32,21 @@ type JobStore interface {
 	SetImageRef(ctx context.Context, jobID, imageRef string) error
 	AssignTask(ctx context.Context, jobID string, workerID int, taskID string) error
 	AppendLog(ctx context.Context, jobID string, workerID int, taskID, line string) error
+	SetTaskStatus(ctx context.Context, jobID, taskID string, status job.TaskStatus, message string) error
+	SetError(ctx context.Context, jobID, message string) error
 	Get(ctx context.Context, jobID string) (*job.Job, error)
 }
 
 type Service struct {
-	NewRepo func() RepoFetcher
-	Images  ImageBuilder
-	// current worker pool refers to one singular worker rather than an array of workers
-	Workers    []WorkerClient
-	Jobs       JobStore
-	RunContext context.Context
+	NewRepo         func() RepoFetcher
+	Images          ImageBuilder
+	Workers         []WorkerClient
+	Jobs            JobStore
+	RunContext      context.Context
+	Artifacts       *Artifacts
+	PublicURL       string
+	TransferTimeout time.Duration
+	runs            sync.WaitGroup
 }
 
 func (s *Service) create(ctx context.Context, j *job.Job) error {
@@ -51,12 +56,14 @@ func (s *Service) create(ctx context.Context, j *job.Job) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if s.Artifacts == nil || len(s.Workers) == 0 || len(j.Tasks) == 0 || j.ArtifactToken == "" || s.PublicURL == "" {
+		return errors.New("CSV artifacts, tasks, token, public URL, and at least one worker are required")
+	}
 	j.Status = job.StatusQueued
 	j.WorkerLogs = make([]job.WorkerLog, len(s.Workers))
 	for workerID := range s.Workers {
 		j.WorkerLogs[workerID] = job.WorkerLog{WorkerID: workerID, Tasks: []job.TaskLog{}}
 	}
-	// Add the job to the memory store
 	if err := s.Jobs.Create(ctx, j); err != nil {
 		return err
 	}
@@ -73,15 +80,17 @@ func (s *Service) Submit(ctx context.Context, j *job.Job) error {
 		runCtx = context.Background()
 	}
 
-	// immediately asynchronously execute the coordinator aspect of the job
-	backgroundJob := *j
-	go func() {
+	backgroundJob := cloneJob(*j)
+	s.runs.Go(func() {
 		if err := s.execute(runCtx, &backgroundJob); err != nil {
 			log.Printf("Job failed: id=%s error=%v", backgroundJob.ID, err)
 		}
-	}()
+	})
 	return nil
 }
+
+// Wait drains accepted jobs before the process removes its artifact directory.
+func (s *Service) Wait() { s.runs.Wait() }
 
 func (s *Service) Run(ctx context.Context, j *job.Job) error {
 	if err := s.create(ctx, j); err != nil {
@@ -94,14 +103,17 @@ func (s *Service) execute(ctx context.Context, j *job.Job) (err error) {
 	// Each job owns its source directory, even when requests run concurrently.
 	repo := s.NewRepo()
 	defer func() {
-		err = errors.Join(err, repo.CleanupRepo())
-		if err == nil {
-			err = s.setStatus(ctx, j, job.StatusCompleted)
+		// A source cleanup failure must not invalidate an already-published result.
+		if cleanupErr := repo.CleanupRepo(); cleanupErr != nil {
+			log.Printf("Source cleanup: job=%s error=%v", j.ID, cleanupErr)
 		}
 		if err != nil {
 			stateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			err = errors.Join(err, s.setStatus(stateCtx, j, job.StatusFailed))
+			err = errors.Join(err, s.Jobs.SetError(stateCtx, j.ID, err.Error()), s.setStatus(stateCtx, j, job.StatusFailed))
+			if cleanupErr := s.Artifacts.Cleanup(j.ID); cleanupErr != nil {
+				log.Printf("Artifact cleanup: job=%s error=%v", j.ID, cleanupErr)
+			}
 		}
 	}()
 
@@ -131,12 +143,16 @@ func (s *Service) execute(ctx context.Context, j *job.Job) (err error) {
 		return err
 	}
 
-	// Split job into tasks and run
 	if err := s.ManageTasks(ctx, j); err != nil {
 		return err
 	}
-
-	return nil
+	if err := s.setStatus(ctx, j, job.StatusMerging); err != nil {
+		return err
+	}
+	if err := s.Artifacts.Merge(ctx, j); err != nil {
+		return err
+	}
+	return s.setStatus(ctx, j, job.StatusCompleted)
 }
 
 func (s *Service) setStatus(ctx context.Context, j *job.Job, status job.Status) error {
@@ -144,99 +160,60 @@ func (s *Service) setStatus(ctx context.Context, j *job.Job, status job.Status) 
 	return s.Jobs.UpdateStatus(ctx, j.ID, status)
 }
 
-// Split jobs into tasks, schedule workers, track execution, etc.
-// main method for runtime task management per job.
+// One goroutine per worker bounds scheduling memory even with many partitions.
+// Workers also enforce a process-wide capacity across concurrent jobs.
 func (s *Service) ManageTasks(ctx context.Context, j *job.Job) error {
-	// TODO: Replace with real job->[]task logic
-	// Create all of the tasks
-	var tasks = []job.Task{}
-	var ARBITRARY_NUMBER_OF_TASKS_REPLACE_LATER = 9
-	for range ARBITRARY_NUMBER_OF_TASKS_REPLACE_LATER {
-		tasks = append(tasks, s.CreateTask(ctx, j))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	tasks := make(chan job.Task, len(j.Tasks))
+	for _, task := range j.Tasks {
+		tasks <- task
 	}
-
-	// Schedule tasks to Non-busy workers.
-	// TODO: More efficient scheduling logic
-	var errs []error
-	currWorker := 0
-
-	// Buffering it to the number of tasks ensures goroutines never get blocked writing to it
-	errChan := make(chan error, len(tasks))
-
-	// Create a buffered channel of workers
-	availableWorkers := make(chan int, len(s.Workers))
-	for i := range s.Workers {
-		availableWorkers <- i
-	}
-
+	close(tasks)
+	errs := make(chan error, len(s.Workers))
 	var wg sync.WaitGroup
-	var workerIdx int
-	for _, task := range tasks {
-		// wait for a free worker if all workers are running a task (1 task per worker for now)
-		select {
-		case <-ctx.Done():
-			// allow running tasks to finish
-			wg.Wait()
-			// Drain the errors from the channel back into your slice safely
-			for err := range errChan {
-				errs = append(errs, err)
+	for workerID, worker := range s.Workers {
+		wg.Go(func() {
+			for task := range tasks {
+				if ctx.Err() != nil {
+					return
+				}
+				err := s.Jobs.AssignTask(ctx, j.ID, workerID, task.ID)
+				if err == nil {
+					base := strings.TrimRight(s.PublicURL, "/") + "/jobs/" + j.ID + "/tasks/" + task.ID
+					err = worker.Run(ctx, job.JobSpec{
+						JobID: j.ID, TaskID: task.ID, ImageRef: j.ImageRef,
+						InputURL: base + "/input", OutputURL: base + "/output", ArtifactToken: j.ArtifactToken,
+						MaxInputBytes: s.Artifacts.MaxChunkBytes, MaxOutputBytes: s.Artifacts.MaxTaskOutputBytes,
+					})
+				}
+				if err == nil {
+					_, err = os.Stat(s.Artifacts.OutputPath(j.ID, task.Index))
+				}
+				status, message := job.TaskCompleted, ""
+				if err != nil {
+					status, message = job.TaskFailed, err.Error()
+					cancel()
+				}
+				stateCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				err = errors.Join(err, s.Jobs.SetTaskStatus(stateCtx, j.ID, task.ID, status, message))
+				stop()
+				if err != nil {
+					cancel()
+					errs <- fmt.Errorf("task %d: %w", task.Index, err)
+					return
+				}
+				if err := os.Remove(s.Artifacts.InputPath(j.ID, task.Index)); err != nil {
+					log.Printf("Input cleanup: job=%s task=%s error=%v", j.ID, task.ID, err)
+				}
 			}
-			// Add context error to errors
-			errs = append(errs, ctx.Err())
-			return errors.Join(errs...)
-		case workerIdx = <-availableWorkers:
-		}
-
-		wg.Add(1)
-
-		// Launch the goroutine
-		// Pass task and currWorker as parameters to avoid loop variable capture bugs
-		go func(t job.Task, workerIdx int) {
-			defer wg.Done()
-			// add the worker back to the pool when it's done with the current task
-			defer func() {
-				availableWorkers <- workerIdx
-			}()
-
-			if err := s.Jobs.AssignTask(ctx, t.JobID, workerIdx, t.ID); err != nil {
-				errChan <- err
-				return
-			}
-
-			// Run the task synchronously inside this specific goroutine
-			err := s.Workers[workerIdx].Run(ctx, job.JobSpec{JobID: t.JobID, TaskID: t.ID, ImageRef: t.ImageRef})
-
-			if err != nil {
-				errChan <- err // Send the error to the channel
-			} else {
-				log.Printf("[Worker: %d] Job %s | Task %s Complete,", workerIdx, t.JobID, t.ID)
-			}
-		}(task, workerIdx) // <-- Variables are copied into the parameters safely here
-
-		currWorker = (currWorker + 1) % len(s.Workers)
+		})
 	}
-
-	// Wait for all goroutines to finish in the background, then close the channel
 	wg.Wait()
-	close(errChan)
-	close(availableWorkers)
-
-	// Drain the errors from the channel back into your slice safely
-	for err := range errChan {
-		errs = append(errs, err)
+	close(errs)
+	failures := []error{ctx.Err()}
+	for err := range errs {
+		failures = append(failures, err)
 	}
-
-	return errors.Join(errs...)
-
-}
-
-// Create a task from job. For now, just creates a task that is a job. Will later divide the job into tasks
-func (s *Service) CreateTask(ctx context.Context, j *job.Job) job.Task {
-	return job.Task{
-		ID:       uuid.New().String(),
-		JobID:    j.ID,
-		ImageRef: j.ImageRef,
-		Status:   job.TaskPending,
-		Logs:     "",
-	}
+	return errors.Join(failures...)
 }

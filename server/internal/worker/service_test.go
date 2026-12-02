@@ -1,12 +1,15 @@
 package worker
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"distributed-job-runner/internal/job"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +18,11 @@ import (
 	"time"
 )
 
-var testSpec = job.JobSpec{JobID: "job-1", ImageRef: "ghcr.io/example/job:job-1"}
+var testSpec = job.JobSpec{
+	JobID: "job-1", TaskID: "task-1", ImageRef: "ghcr.io/example/job:job-1",
+	InputURL: "http://artifacts/input", OutputURL: "http://artifacts/output", ArtifactToken: "secret",
+	MaxInputBytes: 1 << 20, MaxOutputBytes: 1 << 20,
+}
 
 type fakeRunner struct {
 	t        *testing.T
@@ -24,6 +31,8 @@ type fakeRunner struct {
 	contexts map[string]context.Context
 	onCall   func(context.Context, string) error
 	logLine  string
+	copyTo   func(context.Context, io.Reader) error
+	copyFrom func(context.Context) (io.ReadCloser, error)
 }
 
 func (r *fakeRunner) call(ctx context.Context, stage string) error {
@@ -55,6 +64,33 @@ func (r *fakeRunner) Create(ctx context.Context, imageRef string) (string, error
 		return "", err
 	}
 	return "container-1", nil
+}
+
+func (r *fakeRunner) CopyTo(ctx context.Context, containerID, path string, content io.Reader) error {
+	if containerID != "container-1" || path != "/" {
+		r.t.Errorf("copy destination = %q:%q", containerID, path)
+	}
+	if err := r.call(ctx, "copy-to"); err != nil {
+		return err
+	}
+	if r.copyTo != nil {
+		return r.copyTo(ctx, content)
+	}
+	_, err := io.Copy(io.Discard, content)
+	return err
+}
+
+func (r *fakeRunner) CopyFrom(ctx context.Context, containerID, path string) (io.ReadCloser, error) {
+	if containerID != "container-1" || path != "/data/output.csv" {
+		r.t.Errorf("copy source = %q:%q", containerID, path)
+	}
+	if err := r.call(ctx, "copy-from"); err != nil {
+		return nil, err
+	}
+	if r.copyFrom != nil {
+		return r.copyFrom(ctx)
+	}
+	return io.NopCloser(bytes.NewReader(csvArchive(r.t, "output.csv", tar.TypeReg, "value\n42\n"))), nil
 }
 
 func (r *fakeRunner) containers(ctx context.Context, ids []string, stage string) error {
@@ -99,6 +135,47 @@ func (s fakeSink) Write(ctx context.Context, jobID, line string) error {
 		return s.onWrite(ctx, jobID, line)
 	}
 	return ctx.Err()
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func testService(runner ContainerRunner, sink LogSink) Service {
+	return Service{Runner: runner, Logs: sink, HTTP: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		if r.Method == http.MethodGet {
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", ContentLength: 3, Body: io.NopCloser(strings.NewReader("csv")), Header: make(http.Header)}, nil
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Status: "204 No Content", Body: http.NoBody, Header: make(http.Header)}, nil
+	})}}
+}
+
+func csvArchive(t *testing.T, name string, kind byte, contents string) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	archive := tar.NewWriter(&buffer)
+	header := &tar.Header{Name: name, Typeflag: kind, Mode: 0o644}
+	if kind == tar.TypeReg {
+		header.Size = int64(len(contents))
+	}
+	if err := archive.WriteHeader(header); err != nil {
+		t.Fatal(err)
+	}
+	if header.Size > 0 {
+		if _, err := io.WriteString(archive, contents); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
 }
 
 func TestRunLifecycle(t *testing.T) {
@@ -157,19 +234,19 @@ func TestRunLifecycle(t *testing.T) {
 		close(logsFinished)
 		return nil
 	}}
-	service := Service{Runner: runner, Logs: sink}
+	service := testService(runner, sink)
 	if err := service.Run(ctx, testSpec); err != nil {
 		t.Fatal(err)
 	}
-	if len(runner.calls) != 6 || !slices.Equal(runner.calls[:3], []string{"pull", "create", "start"}) || runner.calls[5] != "remove" {
+	if len(runner.calls) != 8 || !slices.Equal(runner.calls[:4], []string{"pull", "create", "copy-to", "start"}) || !slices.Equal(runner.calls[6:], []string{"copy-from", "remove"}) {
 		t.Fatalf("lifecycle calls = %v", runner.calls)
 	}
-	if !slices.Contains(runner.calls[3:5], "logs") || !slices.Contains(runner.calls[3:5], "wait") {
+	if !slices.Contains(runner.calls[4:6], "logs") || !slices.Contains(runner.calls[4:6], "wait") {
 		t.Errorf("missing concurrent logs/wait calls: %v", runner.calls)
 	}
 	for _, stage := range []string{"pull", "create", "start"} {
-		if runner.contexts[stage] != ctx {
-			t.Errorf("%s did not receive caller context", stage)
+		if runner.contexts[stage].Value(contextKey{}) != "request-1" {
+			t.Errorf("%s did not preserve caller context", stage)
 		}
 	}
 	if runner.contexts["logs"] != runner.contexts["wait"] {
@@ -181,7 +258,7 @@ func TestRunLifecycle(t *testing.T) {
 }
 
 func TestRunStageFailures(t *testing.T) {
-	for _, stage := range []string{"pull", "create", "start", "logs", "wait", "remove"} {
+	for _, stage := range []string{"pull", "create", "copy-to", "start", "logs", "wait", "copy-from", "remove"} {
 		t.Run(stage, func(t *testing.T) {
 			primary := errors.New(stage + " failed")
 			cleanup := errors.New("cleanup failed")
@@ -194,7 +271,7 @@ func TestRunStageFailures(t *testing.T) {
 				}
 				return nil
 			}}
-			service := Service{Runner: runner, Logs: fakeSink{}}
+			service := testService(runner, fakeSink{})
 			err := service.Run(t.Context(), testSpec)
 			if !errors.Is(err, primary) {
 				t.Fatalf("Run error = %v, want primary failure %v", err, primary)
@@ -215,10 +292,16 @@ func TestRunStageFailures(t *testing.T) {
 			if stage != "remove" && !errors.Is(err, cleanup) {
 				t.Errorf("Run did not join cleanup failure: %v", err)
 			}
-			if stage == "start" && !slices.Equal(runner.calls, []string{"pull", "create", "start", "remove"}) {
+			if stage == "copy-to" && !slices.Equal(runner.calls, []string{"pull", "create", "copy-to", "remove"}) {
+				t.Errorf("input failure continued running: %v", runner.calls)
+			}
+			if stage == "start" && !slices.Equal(runner.calls, []string{"pull", "create", "copy-to", "start", "remove"}) {
 				t.Errorf("start failure continued running: %v", runner.calls)
 			}
-			if stage != "start" && len(runner.calls) != 6 {
+			if (stage == "logs" || stage == "wait") && (len(runner.calls) != 7 || slices.Contains(runner.calls, "copy-from")) {
+				t.Errorf("failed execution attempted output: %v", runner.calls)
+			}
+			if (stage == "copy-from" || stage == "remove") && len(runner.calls) != 8 {
 				t.Errorf("calls after failure = %v, want full lifecycle", runner.calls)
 			}
 		})
@@ -234,7 +317,7 @@ func TestRunValidatesSpec(t *testing.T) {
 		{JobID: testSpec.JobID, ImageRef: " \n"},
 	} {
 		runner := &fakeRunner{t: t}
-		service := Service{Runner: runner, Logs: fakeSink{}}
+		service := testService(runner, fakeSink{})
 		if err := service.Run(t.Context(), spec); err == nil {
 			t.Errorf("accepted invalid spec: %+v", spec)
 		}
@@ -248,7 +331,7 @@ func TestRunAlreadyCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	runner := &fakeRunner{t: t}
-	service := Service{Runner: runner, Logs: fakeSink{}}
+	service := testService(runner, fakeSink{})
 	if err := service.Run(ctx, testSpec); !errors.Is(err, context.Canceled) {
 		t.Errorf("Run error = %v, want context.Canceled", err)
 	}
@@ -303,7 +386,7 @@ func TestRunExitErrorDrainsLogs(t *testing.T) {
 					output = append(output, line)
 					return nil
 				}}
-				service := Service{Runner: runner, Logs: sink}
+				service := testService(runner, sink)
 				result := make(chan error, 1)
 				go func() { result <- service.Run(t.Context(), testSpec) }()
 				synctest.Wait()
@@ -369,7 +452,7 @@ func TestRunLogFailureCancelsWait(t *testing.T) {
 			return logCtx.Err()
 		}
 	}}
-	service := Service{Runner: runner, Logs: sink}
+	service := testService(runner, sink)
 	err := service.Run(ctx, testSpec)
 	if !errors.Is(err, logErr) || !errors.Is(err, context.Canceled) {
 		t.Errorf("Run error = %v, want sink failure and canceled wait", err)
@@ -439,7 +522,7 @@ func TestRunCancellationJoinsLogsAndDetachesCleanup(t *testing.T) {
 				}
 				return nil
 			}}
-			service := Service{Runner: runner, Logs: fakeSink{}}
+			service := testService(runner, fakeSink{})
 			result := make(chan error, 1)
 			go func() { result <- service.Run(ctx, testSpec) }()
 			if cause == "caller" {

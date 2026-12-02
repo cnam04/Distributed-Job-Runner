@@ -7,6 +7,7 @@ const (
 	StatusCloning   Status = "cloning"
 	StatusBuilding  Status = "building"
 	StatusRunning   Status = "running"
+	StatusMerging   Status = "merging"
 	StatusCompleted Status = "completed"
 	StatusFailed    Status = "failed"
 )
@@ -19,6 +20,14 @@ type Job struct {
 	ImageRef       string      `json:"imageRef"`
 	Status         Status      `json:"status"`
 	WorkerLogs     []WorkerLog `json:"workerLogs"`
+	DatasetName    string      `json:"datasetName"`
+	DatasetBytes   int64       `json:"datasetBytes"`
+	RowsPerChunk   int         `json:"rowsPerChunk"`
+	Tasks          []Task      `json:"tasks"`
+	Error          string      `json:"error,omitempty"`
+	LogsTruncated  bool        `json:"logsTruncated"`
+	ArtifactToken  string      `json:"-"`
+	LogBytes       int         `json:"-"`
 }
 
 // Worker logs are split by task
@@ -34,9 +43,14 @@ type TaskLog struct {
 }
 
 type JobSpec struct {
-	JobID    string `json:"jobId"`
-	TaskID   string `json:"taskId"`
-	ImageRef string `json:"imageRef"`
+	JobID          string `json:"jobId"`
+	TaskID         string `json:"taskId"`
+	ImageRef       string `json:"imageRef"`
+	InputURL       string `json:"inputUrl"`
+	OutputURL      string `json:"outputUrl"`
+	ArtifactToken  string `json:"artifactToken"`
+	MaxInputBytes  int64  `json:"maxInputBytes"`
+	MaxOutputBytes int64  `json:"maxOutputBytes"`
 }
 
 type LogEvent struct {

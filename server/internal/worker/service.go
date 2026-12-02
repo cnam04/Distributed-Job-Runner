@@ -5,14 +5,17 @@ import (
 	"distributed-job-runner/internal/job"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"strings"
+	"net/http"
 	"time"
 )
 
 type ContainerRunner interface {
 	Pull(ctx context.Context, imageRef string) error
 	Create(ctx context.Context, imageRef string) (string, error)
+	CopyTo(ctx context.Context, containerID, path string, content io.Reader) error
+	CopyFrom(ctx context.Context, containerID, path string) (io.ReadCloser, error)
 	Start(ctx context.Context, containerIDs []string) error
 	Logs(ctx context.Context, containerID, jobID string, sink LogSink) error
 	Wait(ctx context.Context, containerIDs []string) error
@@ -43,9 +46,14 @@ func (ConsoleLogSink) Write(ctx context.Context, jobID, line string) error {
 }
 
 type Service struct {
-	Runner ContainerRunner
-	Logs   LogSink
-	Tasks  TaskStore
+	Runner          ContainerRunner
+	Logs            LogSink
+	Tasks           TaskStore
+	HTTP            *http.Client
+	TransferTimeout time.Duration
+	TaskTimeout     time.Duration
+	MaxInputBytes   int64
+	MaxOutputBytes  int64
 }
 
 type TaskStore interface {
@@ -56,9 +64,15 @@ type TaskStore interface {
 }
 
 func (s *Service) Run(ctx context.Context, spec job.JobSpec) (err error) {
-	if strings.TrimSpace(spec.JobID) == "" || strings.TrimSpace(spec.TaskID) == "" || strings.TrimSpace(spec.ImageRef) == "" {
-		return errors.New("jobId, taskId, and imageRef are required")
+	if err = ValidateSpec(spec); err != nil {
+		return err
 	}
+	timeout := s.TaskTimeout
+	if timeout <= 0 {
+		timeout = DefaultTaskTimeout
+	}
+	ctx, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -70,13 +84,15 @@ func (s *Service) Run(ctx context.Context, spec job.JobSpec) (err error) {
 		return err
 	}
 
-	// ponytail: one container per job; add chunk assignments when dataset scheduling exists.
 	containerIDs := []string{containerID}
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		err = errors.Join(err, s.Runner.Remove(cleanupCtx, containerIDs))
 	}()
+	if err = s.stageInput(ctx, containerID, spec); err != nil {
+		return fmt.Errorf("stage input: %w", err)
+	}
 	if err = s.Runner.Start(ctx, containerIDs); err != nil {
 		return err
 	}
@@ -98,5 +114,11 @@ func (s *Service) Run(ctx context.Context, spec job.JobSpec) (err error) {
 	if waitErr != nil && !errors.As(waitErr, &exitErr) {
 		cancel()
 	}
-	return errors.Join(waitErr, <-logErrors)
+	if err = errors.Join(waitErr, <-logErrors); err != nil {
+		return err
+	}
+	if err = s.uploadOutput(ctx, containerID, spec); err != nil {
+		return fmt.Errorf("upload output: %w", err)
+	}
+	return nil
 }

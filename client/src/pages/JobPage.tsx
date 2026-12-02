@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import SiteHeader from '../components/SiteHeader.tsx'
 
-type JobStatus = 'queued' | 'cloning' | 'building' | 'running' | 'completed' | 'failed'
+type JobStatus = 'queued' | 'cloning' | 'building' | 'running' | 'merging' | 'completed' | 'failed'
 
 type TaskLog = {
   taskId: string
@@ -17,12 +17,18 @@ type Job = {
   id: string
   repoUrl: string
   dockerfilePath: string
+  datasetName: string
+  rowsPerChunk: number
+  datasetBytes: number
   imageRef: string
   status: JobStatus
+  tasks: { id: string; index: number; status: string; error?: string }[]
+  error?: string
   workerLogs: WorkerLog[]
+  logsTruncated: boolean
 }
 
-const pipeline: JobStatus[] = ['queued', 'cloning', 'building', 'running', 'completed']
+const pipeline: JobStatus[] = ['queued', 'cloning', 'building', 'running', 'merging', 'completed']
 
 export default function JobPage() {
   const id = decodeURIComponent(window.location.pathname.slice('/jobs/'.length))
@@ -56,7 +62,10 @@ export default function JobPage() {
 
   const currentStep = job ? pipeline.indexOf(job.status) : -1
   const title = job?.repoUrl.split('/').filter(Boolean).at(-1) ?? 'Loading job'
-  const activeWorker = job?.workerLogs.find(({ workerId }) => workerId === activeWorkerId) ?? job?.workerLogs[0]
+  const tasks = job?.tasks ?? []
+  const completedTasks = tasks.filter(({ status }) => status === 'completed').length
+  const taskErrors = tasks.filter(({ error }) => error)
+  const activeWorker = job?.workerLogs?.find(({ workerId }) => workerId === activeWorkerId) ?? job?.workerLogs?.[0]
   const workerOutput = activeWorker?.tasks.map(({ taskId, logs }) => `[Task ${taskId}]\n${logs || 'Waiting for output...\n'}`).join('\n')
 
   return (
@@ -70,10 +79,16 @@ export default function JobPage() {
             <p className="eyebrow">Job / {id}</p>
             <h1 className="title is-2">{title}</h1>
           </div>
-          <div className="running-badge"><span /> {job?.status ?? 'loading'}</div>
+          <div className="running-badge" role="status"><span aria-hidden="true" /> {job?.status ?? 'loading'}</div>
         </div>
 
         {error && <div className="notification is-danger" role="alert">{error}</div>}
+        {(job?.error || taskErrors.length > 0) && (
+          <div className="notification is-danger" role="alert">
+            {job?.error && <p>{job.error}</p>}
+            {taskErrors.map((task) => <p key={task.id}>Task {task.index + 1}: {task.error}</p>)}
+          </div>
+        )}
 
         <section className="box status-card" aria-labelledby="progress-heading">
           <div className="status-card-heading">
@@ -81,7 +96,7 @@ export default function JobPage() {
               <p className="eyebrow">Current stage</p>
               <h2 className="title is-4" id="progress-heading">{job ? job.status : 'Loading status'}</h2>
             </div>
-            <p className="elapsed">Updates every second because I'm just polling for now</p>
+            <p className="elapsed">{job?.status === 'completed' || job?.status === 'failed' ? 'Job finished' : 'Updates every second'}</p>
           </div>
 
           <div className="pipeline">
@@ -89,19 +104,33 @@ export default function JobPage() {
               const complete = job?.status === 'completed' || currentStep > index
               const active = currentStep === index
               return (
-                <div className={`pipeline-step${complete ? ' is-complete' : ''}${active ? ' is-active' : ''}`} key={status}>
+                <div className={`pipeline-step${complete ? ' is-complete' : ''}${active ? ' is-active' : ''}`} key={status} aria-current={active ? 'step' : undefined}>
                   <span>{index + 1}</span>
                   <p>{status}<small>{complete ? 'Done' : active ? 'Current' : 'Pending'}</small></p>
                 </div>
               )
             })}
           </div>
+
+          <div className="mt-5">
+            <label className="label" htmlFor="task-progress">Completed tasks: {completedTasks} / {tasks.length}</label>
+            <progress className="progress is-warning" id="task-progress" value={completedTasks} max={tasks.length || 1}>
+              {completedTasks} / {tasks.length}
+            </progress>
+            {job && tasks.length === 0 && <p className="help">Tasks appear after the dataset is split into chunks.</p>}
+          </div>
+
+          {job?.status === 'completed' && (
+            <a className="button submit-button mt-4" href={`/api/jobs/${encodeURIComponent(id)}/result`} download>
+              Download result CSV
+            </a>
+          )}
         </section>
 
         <div className="columns is-variable is-5 job-grid">
           <section className="column is-8">
             <div className="worker-tabs" aria-label="Workers">
-              {job?.workerLogs.map(({ workerId }) => (
+              {job?.workerLogs?.map(({ workerId }) => (
                 <button
                   className={activeWorker?.workerId === workerId ? 'is-active' : ''}
                   type="button"
@@ -113,6 +142,9 @@ export default function JobPage() {
                 </button>
               ))}
             </div>
+            {job?.logsTruncated && (
+              <p className="notification is-warning" role="status">Logs have been truncated by the server. Some worker output is not shown.</p>
+            )}
             <div className="terminal">
               <div className="terminal-bar">
                 <div className="terminal-dots" aria-hidden="true"><i /><i /><i /></div>
@@ -133,8 +165,11 @@ export default function JobPage() {
               <dl>
                 <div><dt>Repository</dt><dd>{job ? <a href={job.repoUrl}>{job.repoUrl}</a> : 'Loading'}</dd></div>
                 <div><dt>Dockerfile</dt><dd><code>{job?.dockerfilePath ?? 'Loading'}</code></dd></div>
+                <div><dt>Dataset</dt><dd>{job?.datasetName ?? 'Loading'}</dd></div>
+                <div><dt>Dataset size</dt><dd>{job ? `${job.datasetBytes.toLocaleString()} bytes` : 'Loading'}</dd></div>
+                <div><dt>Rows per chunk</dt><dd>{job ? job.rowsPerChunk.toLocaleString() : 'Loading'}</dd></div>
                 <div><dt>Image</dt><dd><code>{job?.imageRef || 'Pending'}</code></dd></div>
-               </dl>
+              </dl>
             </div>
           </aside>
         </div>

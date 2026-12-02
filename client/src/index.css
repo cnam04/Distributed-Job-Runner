@@ -228,6 +228,22 @@ a {
   font-size: 0.9rem;
 }
 
+.input[type="file"] {
+  height: auto;
+  min-height: 3rem;
+  padding: 0.5rem;
+}
+
+.input[type="file"]::file-selector-button {
+  margin-right: 0.75rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid #24547d;
+  border-radius: 3px;
+  color: #dfe4e0;
+  background: #082a4b;
+  cursor: pointer;
+}
+
 .help {
   font-size: 0.7rem;
 }
@@ -287,6 +303,25 @@ a {
 .submission-note strong {
   display: block;
   color: #d4e1ec;
+}
+
+.submission-note code {
+  padding: 0;
+  color: #d4e1ec;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+
+.job-form .help,
+.job-page .notification,
+.job-title-row .title,
+.job-title-row .eyebrow {
+  overflow-wrap: anywhere;
+}
+
+.job-grid > .column,
+.job-title-row > div:first-child {
+  min-width: 0;
 }
 
 .note-dot,
@@ -378,7 +413,7 @@ a {
 .pipeline {
   margin-top: 2rem;
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
 }
 
 .pipeline-step {
@@ -626,6 +661,17 @@ a {
 
 @keyframes blink {
   50% { opacity: 0; }
+}
+
+@media (min-width: 769px) and (max-width: 1023px) {
+  .pipeline {
+    grid-template-columns: repeat(3, 1fr);
+    row-gap: 1.5rem;
+  }
+
+  .pipeline-step:nth-child(3)::before {
+    display: none;
+  }
 }
 
 @media (max-width: 768px) {

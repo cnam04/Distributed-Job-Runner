@@ -1,81 +1,53 @@
-# Server Skeleton
+# Distributed CSV Runner
 
-The coordinator retrieves a GitHub repository, builds one image tagged with the
-job ID, pushes it to GHCR, and dispatches a `JobSpec` to one configured worker.
+The coordinator builds a repository image, streams uploaded CSV into indexed
+partitions, dispatches them to workers, and merges their outputs in input order.
+Workers use HTTP and Docker archive streams; no shared filesystem is required.
 
-The worker pulls the image, runs one container, streams stdout/stderr through a
-`LogSink`, waits for completion, and removes the container. Worker container
-operations never run in the coordinator service.
+See [the CSV milestone implementation log](../docs/csv-processing.md) for the
+container contract, multipart API, configuration flags, storage lifecycle,
+large-upload guidance, test results, and remaining limitations.
 
 ## Run
 
-Run these commands from `server/` in separate terminals. Each process needs
-access to its own Docker daemon, configured through the standard Docker
-environment variables when necessary.
+From `server/`, in separate terminals, with Docker and existing GHCR credentials:
 
 ```sh
-# Worker: set READ_ONLY_GHCR_TOKEN in its environment first.
+# Worker: export READ_ONLY_GHCR_TOKEN first.
 go run ./cmd/worker -addr :8081
 
-# Coordinator: set READ_WRITE_GHCR_TOKEN in its environment first.
-go run ./cmd/coordinator -addr :3000 -worker-url http://localhost:8081
+# Coordinator: export READ_WRITE_GHCR_TOKEN first.
+go run ./cmd/coordinator -worker-url http://localhost:8081 \
+  -public-url http://localhost:3000 -artifact-dir ./artifacts
 ```
 
-Tokens must grant access to `ghcr.io/cnam04/distributed-job-runner`, the existing
-registry repository. The server no longer reads a working-directory-relative
-`.env` file; export credentials before starting each process. For a remote
-worker, change `-worker-url` to its reachable HTTP address.
+Credentials must grant access to `ghcr.io/cnam04/distributed-job-runner`. The
+services do not load `.env` files. Standard Docker environment variables,
+including remote `DOCKER_HOST`, are supported. For multiple machines, configure
+both worker URLs and `-public-url` with addresses reachable by the other peers.
 
-Run the demo client from `client/`; its dev server proxies API requests to the
-coordinator:
-
-```sh
-npm run dev
-# For a coordinator on another machine:
-COORDINATOR_URL=http://coordinator-host:3000 npm run dev
-```
-
-```sh
-curl -i http://localhost:3000/jobs \
-  -H 'Content-Type: application/json' \
-  -d '{"repoUrl":"https://github.com/cnam04/test_repo","dockerfilePath":"Dockerfile"}'
-
-curl http://localhost:3000/jobs/<job-id>
-```
-
-`POST /jobs` returns `201` with the queued job and starts execution in the
-background. The response includes a `Location: /jobs/<job-id>` header. Invalid
-submissions return `400`. `GET /jobs/{id}` returns the current job or `404`.
-
-`POST /jobs/run` on the worker accepts only `jobId` and `imageRef`. It streams
-newline-delimited JSON log events, followed by a `done` or `error` event. The
-coordinator keeps those logs in memory for `GET /jobs/{id}`.
-Coordinator shutdown and coordinator-worker disconnects cancel execution;
-container cleanup uses a separate, bounded context.
+From `client/`, run `npm run dev`. Its `/api` proxy defaults to port 3000;
+`COORDINATOR_URL` overrides the target. Job submission now requires a CSV file.
 
 ## Test
 
 ```sh
-go test ./...
 go test -race ./...
 go vet ./...
-go build -o bin/coordinator ./cmd/coordinator
-go build -o bin/worker ./cmd/worker
+go build ./...
 ```
 
-Tests use stdlib `testing`, fakes, and `httptest` for orchestration, HTTP dispatch,
-repository handling, and the Docker SDK. Local Docker integration tests skip
-when Docker is unavailable. Runnable-container tests use an already-installed
-`python:3.13-slim` image and skip if it is missing; they do not download it.
-Registry integration tests additionally require `RUN_GHCR_TESTS=1` and both
-token variables. They push and delete real test images in GHCR.
+Tests use stdlib `testing`, fakes, and `httptest`. Docker integration tests skip
+when Docker or the already-installed `python:3.13-slim` image is unavailable.
+Registry tests additionally require `RUN_GHCR_TESTS=1`; they push/delete real
+test images. No registry tests are enabled by default.
 
 ## Deliberate Limits
 
-- Job state is in-memory, unbounded, and lost on restart.
-- One worker and one container per job; no scheduler, chunks, retries, or queue.
-- Logs go to worker standard output and the coordinator's in-memory job record.
-- Images remain on their Docker hosts and in GHCR; image retention is not implemented.
-- Source archives may contain regular files and directories, not symlinks or special files.
-- No inter-server authentication or sandboxing: use only trusted repositories
-  on trusted networks. Untrusted Dockerfiles require an isolated, rootless build host.
+- Job state is process-local. Results last until coordinator shutdown.
+- One upload at a time; worker capacity defaults to one task across all jobs.
+- CSV output concatenation only; no retries or restart recovery.
+- Logs are limited to 1 MiB per job. Job metadata and retained results have no TTL.
+- CSV memory is proportional to the largest record, not total dataset size.
+- Images remain on Docker hosts and GHCR; retention is not implemented.
+- Trusted jobs/networks only; no user authentication or Docker build isolation.

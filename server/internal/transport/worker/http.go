@@ -21,13 +21,28 @@ func (f logSinkFunc) Write(ctx context.Context, jobID, line string) error {
 	return f(ctx, jobID, line)
 }
 
-func NewHandler(service *worker.Service) http.Handler {
+func NewHandler(service *worker.Service, concurrency ...int) http.Handler {
+	capacity := 1
+	if len(concurrency) > 0 && concurrency[0] > 0 {
+		capacity = concurrency[0]
+	}
+	slots := make(chan struct{}, capacity)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /jobs/run", func(w http.ResponseWriter, r *http.Request) {
 		var spec job.JobSpec
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-		if err != nil || json.Unmarshal(body, &spec) != nil || strings.TrimSpace(spec.JobID) == "" || strings.TrimSpace(spec.TaskID) == "" || strings.TrimSpace(spec.ImageRef) == "" {
-			http.Error(w, "jobId, taskId, and imageRef are required in valid JSON", http.StatusBadRequest)
+		if err != nil || json.Unmarshal(body, &spec) != nil {
+			http.Error(w, "valid job spec JSON is required", http.StatusBadRequest)
+			return
+		}
+		if err := worker.ValidateSpec(spec); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-r.Context().Done():
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson")

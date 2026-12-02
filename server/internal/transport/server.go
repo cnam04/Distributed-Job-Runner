@@ -13,6 +13,7 @@ func Serve(ctx context.Context, addr string, handler http.Handler) error {
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 		// Jobs can outlive ordinary HTTP write timeouts; the request context cancels execution.
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}

@@ -3,7 +3,10 @@ package dockerservice
 import (
 	"archive/tar"
 	"context"
+	"crypto/rand"
+	"distributed-job-runner/internal/job"
 	"distributed-job-runner/internal/worker"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -16,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/client"
 )
@@ -59,9 +63,15 @@ func TestRunnerCreateStart(t *testing.T) {
 			if !strings.HasPrefix(name, "distributed-job-runner-") || name == "distributed-job-runner-" || name != strings.ToLower(name) {
 				t.Errorf("invalid container name: %q", name)
 			}
-			var request struct{ Image string }
+			var request struct {
+				Image string
+				Env   []string
+			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Image != "example:job" {
 				t.Errorf("create image = %q, err = %v", request.Image, err)
+			}
+			if !slices.Equal(request.Env, []string{"JOB_INPUT_PATH=/data/input.csv", "JOB_OUTPUT_PATH=/data/output.csv"}) {
+				t.Errorf("container environment = %v", request.Env)
 			}
 			w.WriteHeader(http.StatusCreated)
 			io.WriteString(w, `{"Id":"created"}`)
@@ -81,6 +91,119 @@ func TestRunnerCreateStart(t *testing.T) {
 		if got := <-calls; got != want {
 			t.Fatalf("call = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestRunnerCopy(t *testing.T) {
+	api := testSDKClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/containers/container/archive" {
+			t.Errorf("archive endpoint = %s", r.URL)
+		}
+		switch r.Method {
+		case http.MethodPut:
+			if r.URL.Query().Get("path") != "/" || r.URL.Query().Get("noOverwriteDirNonDir") != "true" {
+				t.Errorf("copy destination/options = %s", r.URL)
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != "input archive" {
+				t.Errorf("copy input = %q, err=%v", body, err)
+			}
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			if r.URL.Query().Get("path") != "/data/output.csv" {
+				t.Errorf("copy source = %s", r.URL)
+			}
+			w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString([]byte(`{"name":"output.csv","mode":420}`)))
+			io.WriteString(w, "output archive")
+		default:
+			t.Errorf("unexpected method: %s", r.Method)
+		}
+	})
+	runner := &Runner{ApiClient: api}
+	if err := runner.CopyTo(t.Context(), "container", "/", strings.NewReader("input archive")); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runner.CopyFrom(t.Context(), "container", "/data/output.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	body, err := io.ReadAll(output)
+	if err != nil || string(body) != "output archive" {
+		t.Fatalf("copy output = %q, err=%v", body, err)
+	}
+}
+
+func TestRunnerCopyFromRejectsNonRegular(t *testing.T) {
+	for _, mode := range []os.FileMode{os.ModeDir, os.ModeSymlink, os.ModeNamedPipe} {
+		t.Run(mode.String(), func(t *testing.T) {
+			api := testSDKClient(t, func(w http.ResponseWriter, r *http.Request) {
+				stat, err := json.Marshal(map[string]any{"name": "output.csv", "mode": mode})
+				if err != nil {
+					t.Error(err)
+				}
+				w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(stat))
+				io.WriteString(w, "archive")
+			})
+			body, err := (&Runner{ApiClient: api}).CopyFrom(t.Context(), "container", "/data/output.csv")
+			if body != nil || err == nil || !strings.Contains(err.Error(), "regular file") {
+				t.Fatalf("nonregular output: body=%v err=%v", body, err)
+			}
+		})
+	}
+}
+
+type localImageRunner struct{ *Runner }
+
+func (r localImageRunner) Pull(ctx context.Context, _ string) error { return ctx.Err() }
+
+func TestDockerCSVArtifacts(t *testing.T) {
+	ctx, builder, runner := setupTestDockerService(t)
+	base := os.Getenv("DOCKER_TEST_BASE_IMAGE")
+	if base == "" {
+		base = "python:3.13-slim"
+	}
+	if _, err := builder.ApiClient.ImageInspect(ctx, base); err != nil {
+		t.Skipf("no local shell-capable base image %s: %v", base, err)
+	}
+	dockerfile := "FROM " + base + "\nUSER 65534\nCMD [\"sh\", \"-c\", \"test -r \\\"$JOB_INPUT_PATH\\\" && test ! -w \\\"$JOB_INPUT_PATH\\\" && cat \\\"$JOB_INPUT_PATH\\\" > \\\"$JOB_OUTPUT_PATH\\\"\"]\n"
+	image, err := builder.Build(ctx, dockerFixture(t, dockerfile), "Dockerfile", "test-csv-"+strings.ToLower(rand.Text()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := builder.RemoveLocalImage(cleanupCtx, image); err != nil {
+			t.Error(err)
+		}
+	})
+	const csv = "name,value\nalpha,42\n"
+	var uploaded atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Error("missing artifact bearer credential")
+		}
+		if r.Method == http.MethodGet {
+			io.WriteString(w, csv)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != csv {
+			t.Errorf("uploaded CSV = %q, err=%v", body, err)
+		}
+		uploaded.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	service := worker.Service{Runner: localImageRunner{&runner}, HTTP: server.Client(), Logs: sinkFunc(func(ctx context.Context, _, _ string) error { return ctx.Err() })}
+	err = service.Run(ctx, job.JobSpec{
+		JobID: "csv-job", TaskID: "csv-task", ImageRef: image,
+		InputURL: server.URL + "/input", OutputURL: server.URL + "/output", ArtifactToken: "secret",
+		MaxInputBytes: 1024, MaxOutputBytes: 1024,
+	})
+	if err != nil || !uploaded.Load() {
+		t.Fatalf("non-root CSV pipeline: uploaded=%v err=%v", uploaded.Load(), err)
 	}
 }
 
@@ -283,7 +406,7 @@ func TestRunnerRemoveTriesEveryContainer(t *testing.T) {
 	calls := make(chan string, 3)
 	api := testSDKClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls <- r.URL.Path
-		if r.Method != http.MethodDelete || r.URL.Query().Get("force") != "1" {
+		if r.Method != http.MethodDelete || r.URL.Query().Get("force") != "1" || r.URL.Query().Get("v") != "1" {
 			t.Errorf("incorrect remove request: %s %s", r.Method, r.URL)
 		}
 		if r.URL.Path != "/containers/third" {
@@ -382,7 +505,7 @@ func TestBuilderValidatesPathsAndTags(t *testing.T) {
 func TestDockerOperationsCanceled(t *testing.T) {
 	t.Setenv(ghcrWriteTokenEnv, "write-secret")
 	t.Setenv(ghcrReadTokenEnv, "read-secret")
-	for _, operation := range []string{"build", "push", "pull", "create", "start", "logs", "wait", "remove", "remove image"} {
+	for _, operation := range []string{"build", "push", "pull", "create", "copy-to", "copy-from", "start", "logs", "wait", "remove", "remove image"} {
 		for _, stream := range []bool{false, true} {
 			if stream && (operation == "start" || operation == "remove") {
 				continue
@@ -396,6 +519,9 @@ func TestDockerOperationsCanceled(t *testing.T) {
 					}
 					io.Copy(io.Discard, r.Body)
 					if stream {
+						if operation == "copy-from" {
+							w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString([]byte(`{"name":"output.csv","mode":420}`)))
+						}
 						w.WriteHeader(http.StatusOK)
 						w.(http.Flusher).Flush()
 					}
@@ -418,6 +544,15 @@ func TestDockerOperationsCanceled(t *testing.T) {
 						err = runner.Pull(ctx, ghcrRepository+":job")
 					case "create":
 						_, err = runner.Create(ctx, "example:job")
+					case "copy-to":
+						err = runner.CopyTo(ctx, "container", "/", strings.NewReader("archive"))
+					case "copy-from":
+						var body io.ReadCloser
+						body, err = runner.CopyFrom(ctx, "container", "/data/output.csv")
+						if err == nil {
+							_, err = io.Copy(io.Discard, body)
+							body.Close()
+						}
 					case "start":
 						err = runner.Start(ctx, []string{"container"})
 					case "logs":

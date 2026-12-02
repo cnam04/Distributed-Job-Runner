@@ -17,4 +17,6 @@ type Task struct {
 	ImageRef string     `json:"imageRef"`
 	Status   TaskStatus `json:"status"`
 	Logs     string     `json:"logs"`
+	Index    int        `json:"index"`
+	Error    string     `json:"error,omitempty"`
 }

@@ -1,6 +1,14 @@
 # Distributed-Job-Runner
 Distributed job runner for parellelizable workloads.
 
+The current CSV-processing milestone, setup, limits, and verification results
+are documented in [docs/csv-processing.md](docs/csv-processing.md).
+
+Start the local coordinator, two workers, and web client with `./dev.sh`.
+Use `./dev.sh 4` for four workers. The launcher loads a trusted root `.env`,
+requires both GHCR tokens, and stops its services with Ctrl+C. See
+[the demo guide](docs/csv-demo.md#one-command-startup) for details.
+
 Allows for slow scripts to be run over multiple containers on school servers. For example, a student submits a preprocessing script and a dataset containing 50,000 images -> dataset is split into chunks and the script is run on chunks distributed across multiple servers. 
 
 This software both speeds up processing and eliminates the need for SUNY New Paltz students to rely on local computers.
@@ -106,7 +114,5 @@ sequence -> the order of the log messages, so that jobs can be easily sorted thr
 - _React:_ wide component support, easy to use with changing states
 - _SQLite:_ Not much data is being stored, and the biggest priority here is just to have a fast and simple way to query and update state data by eliminating the need for a separate database server. Anything else would be overkill
 - _Golang:_ The system will need to manage many concurrent operations like HTTP requests, job execution, log/health monitoring, and distributed workers. Goroutines make concurrent I/O heavy work simple and straightforward without sacrificing performance. 
-
-
 
 

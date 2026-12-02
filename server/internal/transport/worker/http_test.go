@@ -4,6 +4,7 @@ import (
 	"context"
 	"distributed-job-runner/internal/job"
 	"distributed-job-runner/internal/worker"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,18 +13,25 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-var testSpec = job.JobSpec{JobID: "job-1", ImageRef: "ghcr.io/example/job:job-1"}
+var testSpec = job.JobSpec{
+	JobID: "job-1", TaskID: "task-1", ImageRef: "ghcr.io/example/job:job-1",
+	InputURL: "http://artifacts/input", OutputURL: "http://artifacts/output", ArtifactToken: "secret",
+	MaxInputBytes: 1024, MaxOutputBytes: 1024,
+}
 
-const validSpecJSON = `{"jobId":"job-1","imageRef":"ghcr.io/example/job:job-1"}`
+const validSpecJSON = `{"jobId":"job-1","taskId":"task-1","imageRef":"ghcr.io/example/job:job-1","inputUrl":"http://artifacts/input","outputUrl":"http://artifacts/output","artifactToken":"secret","maxInputBytes":1024,"maxOutputBytes":1024}`
 
 type fakeRunner struct {
 	mu      sync.Mutex
 	calls   []string
 	failure error
+	pull    func(context.Context) error
 }
 
 func (r *fakeRunner) call(stage string) error {
@@ -33,10 +41,25 @@ func (r *fakeRunner) call(stage string) error {
 	return r.failure
 }
 
-func (r *fakeRunner) Pull(context.Context, string) error { return r.call("pull") }
+func (r *fakeRunner) Pull(ctx context.Context, _ string) error {
+	err := r.call("pull")
+	if r.pull != nil {
+		return errors.Join(err, r.pull(ctx))
+	}
+	return err
+}
 
 func (r *fakeRunner) Create(context.Context, string) (string, error) {
 	return "container", r.call("create")
+}
+
+func (r *fakeRunner) CopyTo(_ context.Context, _, _ string, content io.Reader) error {
+	_, err := io.Copy(io.Discard, content)
+	return errors.Join(err, r.call("copy-to"))
+}
+
+func (r *fakeRunner) CopyFrom(context.Context, string, string) (io.ReadCloser, error) {
+	return nil, errors.New("unexpected output copy")
 }
 
 func (r *fakeRunner) Start(context.Context, []string) error { return r.call("start") }
@@ -61,6 +84,13 @@ func TestWorkerValidation(t *testing.T) {
 		{"missing fields", `{}`},
 		{"missing jobId", `{"imageRef":"ghcr.io/example/job:job-1"}`},
 		{"missing imageRef", `{"jobId":"job-1"}`},
+		{"missing taskId", strings.Replace(validSpecJSON, `"taskId":"task-1",`, "", 1)},
+		{"missing inputUrl", strings.Replace(validSpecJSON, `"inputUrl":"http://artifacts/input",`, "", 1)},
+		{"missing outputUrl", strings.Replace(validSpecJSON, `"outputUrl":"http://artifacts/output",`, "", 1)},
+		{"missing artifactToken", strings.Replace(validSpecJSON, `"artifactToken":"secret",`, "", 1)},
+		{"invalid input URL", strings.Replace(validSpecJSON, "http://artifacts/input", "file:///tmp/input", 1)},
+		{"invalid output URL", strings.Replace(validSpecJSON, "http://artifacts/output", "ftp://artifacts/output", 1)},
+		{"invalid limit", strings.Replace(validSpecJSON, `"maxInputBytes":1024`, `"maxInputBytes":0`, 1)},
 		{"blank jobId", `{"jobId":" \t\n","imageRef":"image:job"}`},
 		{"blank imageRef", `{"jobId":"job-1","imageRef":" \t\n"}`},
 		{"null jobId", `{"jobId":null,"imageRef":"image:job"}`},
@@ -71,7 +101,7 @@ func TestWorkerValidation(t *testing.T) {
 			runner := &fakeRunner{failure: errors.New("invalid spec reached runner")}
 			response := httptest.NewRecorder()
 			NewHandler(&worker.Service{Runner: runner}).ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/jobs/run", strings.NewReader(test.body)))
-			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "jobId and imageRef are required in valid JSON") {
+			if response.Code != http.StatusBadRequest || response.Body.Len() == 0 {
 				t.Errorf("response = %d %q, want validation error 400", response.Code, response.Body.String())
 			}
 			if len(runner.calls) != 0 {
@@ -133,7 +163,8 @@ func TestClientResponses(t *testing.T) {
 					t.Errorf("request = %s %s, content type %q", r.Method, r.URL, r.Header.Get("Content-Type"))
 				}
 				body, err := io.ReadAll(r.Body)
-				if err != nil || string(body) != validSpecJSON {
+				var spec job.JobSpec
+				if err != nil || json.Unmarshal(body, &spec) != nil || spec != testSpec {
 					t.Errorf("request spec = %s, err=%v, want %s", body, err, validSpecJSON)
 				}
 				w.WriteHeader(test.status)
@@ -169,9 +200,9 @@ func TestClientStreamsLogs(t *testing.T) {
 	}))
 	defer server.Close()
 	var logs []string
-	client := Client{URL: server.URL, HTTP: server.Client(), Log: func(_ context.Context, jobID, line string) error {
-		if jobID != testSpec.JobID {
-			t.Errorf("log job ID = %q, want %q", jobID, testSpec.JobID)
+	client := Client{URL: server.URL, HTTP: server.Client(), Log: func(_ context.Context, jobID, taskID, line string) error {
+		if jobID != testSpec.JobID || taskID != testSpec.TaskID {
+			t.Errorf("log job/task ID = %q/%q", jobID, taskID)
 		}
 		logs = append(logs, line)
 		return nil
@@ -280,4 +311,79 @@ func TestClientInvalidURL(t *testing.T) {
 	if err := client.Run(t.Context(), testSpec); err == nil || !strings.Contains(err.Error(), "missing ']' in host") {
 		t.Errorf("Run error = %v, want invalid URL error", err)
 	}
+}
+
+func TestWorkerConcurrency(t *testing.T) {
+	for _, capacity := range []int{1, 2} {
+		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				var active, started atomic.Int32
+				runner := &fakeRunner{failure: errors.New("done"), pull: func(context.Context) error {
+					current := active.Add(1)
+					defer active.Add(-1)
+					if current > int32(capacity) {
+						t.Errorf("running jobs = %d, capacity=%d", current, capacity)
+					}
+					started.Add(1)
+					<-release
+					return nil
+				}}
+				service := &worker.Service{Runner: runner}
+				handler := NewHandler(service)
+				if capacity != 1 {
+					handler = NewHandler(service, capacity)
+				}
+				var requests sync.WaitGroup
+				for i := range capacity + 2 {
+					requests.Go(func() {
+						body := strings.Replace(validSpecJSON, "job-1", fmt.Sprintf("job-%d", i+2), 1)
+						handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/jobs/run", strings.NewReader(body)))
+					})
+				}
+				synctest.Wait()
+				if got := started.Load(); got != int32(capacity) {
+					t.Errorf("running jobs = %d, want %d", got, capacity)
+				}
+				close(release)
+				requests.Wait()
+				if started.Load() != int32(capacity+2) {
+					t.Errorf("started=%d, want %d", started.Load(), capacity+2)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerCanceledWhileQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var started atomic.Int32
+		runner := &fakeRunner{failure: errors.New("done"), pull: func(context.Context) error {
+			started.Add(1)
+			<-release
+			return nil
+		}}
+		handler := NewHandler(&worker.Service{Runner: runner})
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/jobs/run", strings.NewReader(validSpecJSON)))
+		}()
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		queuedDone := make(chan struct{})
+		go func() {
+			defer close(queuedDone)
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodPost, "/jobs/run", strings.NewReader(validSpecJSON)))
+		}()
+		synctest.Wait()
+		cancel()
+		<-queuedDone
+		if started.Load() != 1 {
+			t.Errorf("queued cancellation started another job: %d", started.Load())
+		}
+		close(release)
+		<-firstDone
+	})
 }

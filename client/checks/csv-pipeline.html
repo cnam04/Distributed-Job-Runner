@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CSV pipeline checks</title>
+  </head>
+  <body>
+    <!-- Run npm run dev and open /checks/csv-pipeline.html. No backend is needed. -->
+    <pre id="checks" role="status">Running CSV pipeline checks...</pre>
+    <div id="root"></div>
+    <script type="module">
+      import { createElement } from 'react'
+      import { flushSync } from 'react-dom'
+      import { createRoot } from 'react-dom/client'
+      import SubmitJobPage from '../src/pages/SubmitJobPage.tsx'
+      import JobPage from '../src/pages/JobPage.tsx'
+      import 'bulma/css/bulma.min.css'
+      import '../src/index.css'
+
+      const content = document.getElementById('root')
+      const root = createRoot(content)
+      const output = document.getElementById('checks')
+      const requests = []
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+      const assert = (condition, message) => {
+        if (!condition) throw new Error(message)
+      }
+      const fitsViewport = () => {
+        const overflow = [...document.querySelectorAll('*')].filter((element) => element.getBoundingClientRect().right > innerWidth)
+        assert(document.documentElement.scrollWidth <= innerWidth, `Page overflows ${innerWidth}px viewport: ${overflow.slice(0, 8).map((element) => element.className || element.tagName).join(', ')}`)
+      }
+
+      window.XMLHttpRequest = class {
+        upload = {}
+        constructor() { requests.push(this) }
+        open(method, url) { this.method = method; this.url = url }
+        send(data) { this.data = data }
+        respond(status, body) {
+          this.status = status
+          this.responseText = body
+          this.onload()
+        }
+      }
+
+      try {
+        flushSync(() => root.render(createElement(SubmitJobPage)))
+        const form = document.querySelector('form')
+        const rows = form.elements.namedItem('rowsPerChunk')
+        const dataset = form.elements.namedItem('dataset')
+        assert(rows.required && rows.value === '250000' && rows.min === '1' && rows.step === '1', 'Chunk input contract')
+        assert(dataset.required && dataset.accept.includes('.csv') && !form.checkValidity(), 'CSV must be required')
+
+        const file = new File(['column\nvalue\n'], 'dataset.csv', { type: 'text/csv' })
+        // Simulate a configured server accepting more than 20 GiB without allocating it.
+        Object.defineProperty(file, 'size', { value: 21 * 1024 ** 3 })
+        file.text = file.arrayBuffer = file.stream = () => { throw new Error('Do not read the entire file') }
+        const selection = new DataTransfer()
+        selection.items.add(file)
+        dataset.files = selection.files
+        assert(dataset.files[0].size > 20 * 1024 ** 3, 'Large file check must exceed the default server limit')
+        for (const invalid of ['0', '-1', '1.5']) {
+          rows.value = invalid
+          form.requestSubmit()
+          assert(!rows.checkValidity() && requests.length === 0, `Invalid chunk size accepted: ${invalid}`)
+        }
+        rows.value = '250000'
+        fitsViewport()
+        flushSync(() => form.requestSubmit())
+        let request = requests.at(-1)
+        assert(request.method === 'POST' && request.url === '/api/jobs', 'Submission endpoint')
+        assert([...request.data.keys()].join(',') === 'repoUrl,dockerfilePath,rowsPerChunk,dataset', 'Multipart metadata must precede the dataset')
+        assert(request.data.get('repoUrl') === form.elements.namedItem('repoUrl').value, 'Repository metadata')
+        assert(request.data.get('dockerfilePath') === 'Dockerfile' && request.data.get('rowsPerChunk') === '250000', 'Chunk and Dockerfile metadata')
+        assert(request.data.get('dataset') === dataset.files[0], 'File must be passed directly to FormData')
+        assert([...form.querySelectorAll('input, button')].every((control) => control.disabled), 'Controls must be disabled while submitting')
+        flushSync(() => request.upload.onprogress({ lengthComputable: true, loaded: 48, total: 100 }))
+        assert(document.querySelector('progress').value === 48 && form.textContent.includes('48%'), 'Upload percentage')
+        flushSync(() => request.upload.onprogress({ lengthComputable: false, loaded: 48, total: 0 }))
+        assert(!document.querySelector('progress').hasAttribute('value'), 'Unknown upload length must be indeterminate')
+        flushSync(() => request.upload.onprogress({ lengthComputable: true, loaded: 100, total: 100 }))
+        flushSync(() => request.upload.onload())
+        assert(document.getElementById('upload-status').textContent.includes('100% complete. Validating'), 'Upload completion must distinguish server validation')
+        assert(document.querySelector('progress').getAttribute('aria-labelledby') === 'upload-status', 'Upload progress accessible name')
+        request.respond(400, JSON.stringify({ error: 'CSV header is missing' }))
+        await tick()
+        assert(form.querySelector('[role="alert"]').textContent.includes('CSV header is missing'), 'Show server validation errors')
+        assert(!rows.disabled && !dataset.disabled && !form.querySelector('button').disabled, 'Re-enable controls on error')
+
+        for (const [status, body, expected] of [
+          [413, '', 'configured size limit'],
+          [500, 'Worker unavailable', 'Worker unavailable'],
+          [201, '{}', 'no job ID'],
+        ]) {
+          flushSync(() => form.requestSubmit())
+          requests.at(-1).respond(status, body)
+          await tick()
+          assert(form.querySelector('[role="alert"]').textContent.includes(expected), `Useful error for HTTP ${status}`)
+        }
+        flushSync(() => form.requestSubmit())
+        request = requests.at(-1)
+        request.onerror()
+        await tick()
+        assert(form.querySelector('[role="alert"]').textContent.includes('network connection'), 'Useful network error')
+
+        const job = {
+          id: 'csv check', repoUrl: 'https://github.com/example/csv-job', dockerfilePath: 'Dockerfile',
+          datasetName: 'dataset.csv', rowsPerChunk: 250000, datasetBytes: 1024,
+          imageRef: 'example/csv-job:latest', status: 'merging', logsTruncated: true,
+          error: 'One chunk failed',
+          tasks: [
+            { id: 'a', index: 0, status: 'completed' },
+            { id: 'b', index: 1, status: 'running' },
+            { id: 'c', index: 2, status: 'failed', error: 'Invalid output CSV' },
+          ],
+          workerLogs: [{ workerId: 0, tasks: [{ taskId: 'a', logs: 'Processed chunk\n' }] }],
+        }
+        history.replaceState(null, '', '/jobs/csv%20check')
+        window.fetch = async (url) => {
+          assert(url === '/api/jobs/csv%20check', 'Job endpoint must encode its ID')
+          return { ok: true, json: async () => structuredClone(job) }
+        }
+        flushSync(() => root.render(createElement(JobPage)))
+        await tick()
+        assert(document.querySelector('[aria-current="step"]').textContent.includes('merging'), 'Merging pipeline stage')
+        assert(document.getElementById('task-progress').value === 1 && document.getElementById('task-progress').max === 3, 'Completed tasks / total progress')
+        assert(document.querySelector('label[for="task-progress"]').textContent.includes('1 / 3'), 'Task progress accessible label')
+        assert(content.textContent.includes('One chunk failed') && content.textContent.includes('Task 3: Invalid output CSV'), 'Show job and task errors')
+        assert(content.textContent.includes('Logs have been truncated'), 'Show log truncation')
+        assert(document.querySelector('dl').textContent.includes('dataset.csv') && document.querySelector('dl').textContent.includes(job.rowsPerChunk.toLocaleString()), 'Dataset metadata')
+        fitsViewport()
+
+        const chunkTasks = job.tasks
+        for (const status of ['queued', 'cloning', 'building', 'running', 'merging', 'failed', 'completed']) {
+          job.status = status
+          job.tasks = status === 'queued' ? [] : status === 'completed' ? chunkTasks.map((task) => ({ ...task, status: 'completed', error: undefined })) : chunkTasks
+          job.logsTruncated = false
+          job.error = ''
+          flushSync(() => root.render(createElement(JobPage, { key: status })))
+          await tick()
+          const download = document.querySelector('a[download]')
+          assert(Boolean(download) === (status === 'completed'), `Download must only appear on completion, not ${status}`)
+          if (download) assert(download.getAttribute('href') === '/api/jobs/csv%20check/result', 'Download must link directly to the result endpoint')
+          assert(!content.textContent.includes('Logs have been truncated'), 'Hide truncation notice when logs are complete')
+          if (status === 'queued') assert(document.getElementById('task-progress').value === 0 && document.getElementById('task-progress').max === 1, 'Empty task list must have valid progress bounds')
+          fitsViewport()
+        }
+        output.textContent = `PASS: CSV upload, validation, error recovery, task progress, download gating, and ${innerWidth}px layout`
+        output.dataset.result = 'passed'
+      } catch (error) {
+        output.textContent = `FAIL: ${error.stack}`
+        output.dataset.result = 'failed'
+        root.unmount()
+      }
+    </script>
+  </body>
+</html>

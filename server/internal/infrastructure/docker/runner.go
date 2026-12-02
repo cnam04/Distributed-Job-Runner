@@ -14,6 +14,7 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -47,7 +48,10 @@ func (r *Runner) Create(ctx context.Context, imageRef string) (string, error) {
 		return "", errors.New("no image specified to create container from")
 	}
 	name := "distributed-job-runner-" + strings.ToLower(rand.Text())
-	result, err := r.ApiClient.ContainerCreate(ctx, client.ContainerCreateOptions{Image: imageRef, Name: name})
+	result, err := r.ApiClient.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Image: imageRef, Name: name,
+		Config: &container.Config{Env: []string{"JOB_INPUT_PATH=/data/input.csv", "JOB_OUTPUT_PATH=/data/output.csv"}},
+	})
 	if err != nil {
 		// Docker may have created the container even if its response was lost.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -59,6 +63,25 @@ func (r *Runner) Create(ctx context.Context, imageRef string) (string, error) {
 		return "", errors.Join(err, cleanupErr)
 	}
 	return result.ID, nil
+}
+
+func (r *Runner) CopyTo(ctx context.Context, containerID, path string, content io.Reader) error {
+	_, err := r.ApiClient.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{
+		DestinationPath: path, Content: content,
+	})
+	return errors.Join(err, ctx.Err())
+}
+
+func (r *Runner) CopyFrom(ctx context.Context, containerID, path string) (io.ReadCloser, error) {
+	result, err := r.ApiClient.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: path})
+	if err != nil {
+		return nil, err
+	}
+	if !result.Stat.Mode.IsRegular() || result.Stat.LinkTarget != "" {
+		result.Content.Close()
+		return nil, errors.New("output must be a regular file")
+	}
+	return result.Content, nil
 }
 
 func (r *Runner) Start(ctx context.Context, containerIDs []string) error {
@@ -168,7 +191,7 @@ func (r *Runner) Wait(ctx context.Context, containerIDs []string) error {
 func (r *Runner) Remove(ctx context.Context, containerIDs []string) error {
 	var removeErrors []error
 	for _, id := range containerIDs {
-		if _, err := r.ApiClient.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true}); err != nil {
+		if _, err := r.ApiClient.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil {
 			removeErrors = append(removeErrors, fmt.Errorf("remove container %s: %w", id, err))
 		}
 	}
