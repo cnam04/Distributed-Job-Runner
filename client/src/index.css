@@ -248,6 +248,94 @@ a {
   font-size: 0.7rem;
 }
 
+.help-link {
+  padding: 0;
+  border: 0;
+  color: #ffad68;
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.help-link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dockerfile-dialog {
+  width: min(42rem, calc(100% - 2rem));
+  max-height: calc(100% - 2rem);
+  padding: 2rem;
+  border: 1px solid #24547d;
+  border-radius: 4px;
+  color: #dce2dd;
+  background: #062645;
+  line-height: 1.6;
+}
+
+.dockerfile-dialog::backdrop {
+  background: rgba(0, 12, 24, 0.8);
+}
+
+.dockerfile-dialog-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+  margin-bottom: 1rem;
+}
+
+.dockerfile-dialog-heading .title {
+  margin: 0;
+}
+
+.dialog-close {
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  border: 1px solid #24547d;
+  border-radius: 3px;
+  color: #dce2dd;
+  background: transparent;
+  font-size: 1.4rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dockerfile-prompt-label {
+  margin: 1.5rem 0 0.5rem;
+  font-weight: 700;
+}
+
+.dockerfile-prompt {
+  display: block;
+  width: 100%;
+  height: 13rem;
+  padding: 1rem;
+  resize: vertical;
+  border: 1px solid #24547d;
+  border-radius: 3px;
+  color: #dce2dd;
+  background: #001b36;
+  font: 0.8rem/1.6 "SFMono-Regular", Consolas, monospace;
+}
+
+.dockerfile-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+  margin-top: 1rem;
+  font-size: 0.8rem;
+}
+
+.dockerfile-dialog-note {
+  margin-top: 1.5rem;
+  color: #a9b0ab;
+  font-size: 0.8rem;
+}
+
 .path-control,
 .command-control {
   display: flex;

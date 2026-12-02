@@ -1,10 +1,34 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import SiteHeader from '../components/SiteHeader.tsx'
+
+const dockerfilePrompt = `Help me prepare this project to run on a distributed CSV job runner. Inspect the project and create a file named Dockerfile in the repository root.
+
+The Dockerfile should install the dependencies and configure the container to run the project's CSV processing program automatically. Use the existing project structure and explain any changes needed.
+
+The program must:
+- Read a CSV chunk from the path in JOB_INPUT_PATH (/data/input.csv).
+- Write its result as a CSV to the path in JOB_OUTPUT_PATH (/data/output.csv).
+- Process each chunk independently without relying on shared storage or task completion order.
+- Write a nonempty, consistent CSV header across all chunks, even when a chunk has no output rows.
+- Exit with code 0 on success and a nonzero code on failure.
+
+If the existing program does not meet these requirements, update it or explain the necessary changes. Show me how to build and test the image locally. Ask for any project details you need rather than guessing.`
 
 export default function SubmitJobPage() {
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [uploadPercent, setUploadPercent] = useState<number | null>(0)
+  const [copyStatus, setCopyStatus] = useState('')
+  const dialogRef = useRef<HTMLDialogElement>(null)
+
+  async function copyPrompt() {
+    try {
+      await navigator.clipboard.writeText(dockerfilePrompt)
+      setCopyStatus('Prompt copied.')
+    } catch {
+      setCopyStatus('Could not copy automatically. Select the prompt and copy it manually.')
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -124,10 +148,12 @@ export default function SubmitJobPage() {
                     name="dockerfilePath"
                     type="text"
                     defaultValue="Dockerfile"
+                    aria-describedby="dockerfile-help"
                     disabled={submitting}
                     required
                   />
                 </div>
+                <p className="help" id="dockerfile-help">Need a Dockerfile? Get an <button className="help-link" type="button" disabled={submitting} onClick={() => { setCopyStatus(''); dialogRef.current?.showModal() }}>AI prompt</button> to generate one in seconds!</p>
               </div>
 
               <div className="field">
@@ -166,11 +192,6 @@ export default function SubmitJobPage() {
                 <p className="help" id="dataset-help">Upload limit: 20 GiB by default, configurable by the server administrator. The server validates your CSV.</p>
               </div>
 
-              <div className="submission-note">
-                <span className="note-dot" aria-hidden="true" />
-                <p><strong>Container contract</strong>Your container must read each chunk from <code>/data/input.csv</code> and write its CSV result to <code>/data/output.csv</code>. The server merges task outputs into one downloadable CSV.</p>
-              </div>
-
               {error && <p className="help is-danger mb-4" role="alert">{error}</p>}
 
               {submitting && (
@@ -193,6 +214,24 @@ export default function SubmitJobPage() {
           </section>
         </div>
       </main>
+
+      <dialog className="dockerfile-dialog" ref={dialogRef} aria-labelledby="dockerfile-dialog-title" onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); dialogRef.current?.close() } }}>
+        <div className="dockerfile-dialog-heading">
+          <div>
+            <p className="eyebrow">Job preparation</p>
+            <h2 className="title is-4" id="dockerfile-dialog-title">Create a Dockerfile</h2>
+          </div>
+          <button className="dialog-close" type="button" aria-label="Close" title="Close" onClick={() => dialogRef.current?.close()}>&times;</button>
+        </div>
+        <p>A Dockerfile is a set of instructions for building a container image. It describes the environment, dependencies, and command needed to run your project. The job runner builds that image from your repository and runs it on its workers.</p>
+        <p className="dockerfile-prompt-label">Prompt for your AI assistant</p>
+        <textarea className="dockerfile-prompt" aria-label="Dockerfile generation prompt" readOnly value={dockerfilePrompt} onFocus={(event) => event.currentTarget.select()} />
+        <div className="dockerfile-dialog-actions">
+          <button className="button submit-button" type="button" onClick={() => void copyPrompt()}>Copy prompt</button>
+          <span role="status">{copyStatus}</span>
+        </div>
+        <p className="dockerfile-dialog-note">Share your project files or open your AI assistant in the project so it can inspect them. Review the generated changes and commit the Dockerfile to your repository before submitting.</p>
+      </dialog>
     </div>
   )
 }

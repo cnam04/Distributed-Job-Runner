@@ -17,12 +17,6 @@ export default function SiteHeader({ current }: SiteHeaderProps) {
         </a>
 
         <nav className="header-nav" aria-label="Primary navigation">
-          <a className={current === 'submit' ? 'is-current' : ''} href="/">
-            Submit job
-          </a>
-          <a className={current === 'job' ? 'is-current' : ''} href="/jobs/demo-job-42">
-            Demo job
-          </a>
         </nav>
       </div>
     </header>

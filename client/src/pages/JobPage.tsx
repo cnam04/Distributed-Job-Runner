@@ -75,7 +75,7 @@ export default function JobPage() {
       <main className="container is-max-desktop page-content job-page">
         <div className="job-title-row">
           <div>
-            <a className="back-link" href="/">&lt;- All jobs</a>
+            <a className="back-link" href="/">&lt;- Home</a>
             <p className="eyebrow">Job / {id}</p>
             <h1 className="title is-2">{title}</h1>
           </div>
@@ -96,7 +96,7 @@ export default function JobPage() {
               <p className="eyebrow">Current stage</p>
               <h2 className="title is-4" id="progress-heading">{job ? job.status : 'Loading status'}</h2>
             </div>
-            <p className="elapsed">{job?.status === 'completed' || job?.status === 'failed' ? 'Job finished' : 'Updates every second'}</p>
+            <p className="elapsed">{job?.status === 'completed' || job?.status === 'failed' ? 'Job finished' : ''}</p>
           </div>
 
           <div className="pipeline">
